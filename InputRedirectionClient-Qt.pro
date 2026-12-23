@@ -4,7 +4,7 @@
 #
 #-------------------------------------------------
 
-QT       += core gui network gamepad
+QT       += core gui network
 
 greaterThan(QT_MAJOR_VERSION, 4): QT += widgets
 
@@ -24,5 +24,9 @@ DEFINES += QT_DEPRECATED_WARNINGS
 
 
 SOURCES += main.cpp
+
+# Gamepad input is read through SDL3 directly: Qt5's QtGamepad module was
+# discontinued and has no Qt6 release (no qt6-gamepad package exists).
+LIBS += -lSDL3
 
 #HEADERS  += widget.h
