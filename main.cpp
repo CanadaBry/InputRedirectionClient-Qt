@@ -31,6 +31,9 @@
 #include <QComboBox>
 #include <QPainter>
 #include <QSocketNotifier>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QListWidget>
 
 #include <SDL3/SDL.h>
 
@@ -81,7 +84,9 @@ double lx = 0.0, ly = 0.0;
 double rx = 0.0, ry = 0.0;
 u32 buttons = 0;
 u32 interfaceButtons = 0;
-QString ipAddress;
+// Enabled 3DS targets that frames are fanned out to; rebuilt from the
+// target list UI whenever it changes.
+QList<QHostAddress> targetAddresses;
 int yAxisMultiplier = 1;
 bool abInverse = false;
 bool xyInverse = false;
@@ -250,7 +255,13 @@ void sendFrame(void)
     qToLittleEndian(circlePadState, (uchar *)ba.data() + 8);
     qToLittleEndian(cppState, (uchar *)ba.data() + 12);
     qToLittleEndian(interfaceButtons, (uchar *)ba.data() + 16);
-    QUdpSocket().writeDatagram(ba, QHostAddress(ipAddress), 4950);
+
+    // Fan out: the same frame is sent to every enabled target. Frames carry
+    // absolute state, so each 3DS can reconstruct input independently and no
+    // per-target coordination is needed. One socket is reused for all sends.
+    static QUdpSocket udpSocket;
+    for (const QHostAddress &target : targetAddresses)
+        udpSocket.writeDatagram(ba, target, 4950);
 }
 
 // ---------------------------------------------------------------------------
@@ -789,7 +800,9 @@ class Widget : public QWidget
 private:
     QVBoxLayout *layout;
     QFormLayout *formLayout;
-    QLineEdit *addrLineEdit;
+    QListWidget *targetList;
+    QLineEdit *newTargetEdit;
+    QPushButton *addTargetButton, *removeTargetButton;
     QCheckBox *invertYCheckbox, *invertABCheckbox, *invertXYCheckbox;
     QPushButton *homeButton, *powerButton, *longPowerButton, *remapConfigButton;
     QPushButton *touchScreenToggle;
@@ -800,15 +813,38 @@ public:
     {
         layout = new QVBoxLayout(this);
 
-        addrLineEdit = new QLineEdit(this);
-        addrLineEdit->setClearButtonEnabled(true);
+        // 3DS target management: a list of targets with a per-target enable
+        // checkbox, plus add/remove controls below it.
+        QGroupBox *targetGroup = new QGroupBox(tr("3DS targets"), this);
+        {
+            QVBoxLayout *targetGroupLayout = new QVBoxLayout(targetGroup);
+            targetList = new QListWidget(targetGroup);
+            targetList->setSelectionMode(QAbstractItemView::ExtendedSelection);
+            // Compact for a few targets, scrollable once the window would
+            // otherwise grow too tall.
+            targetList->setSizeAdjustPolicy(QAbstractScrollArea::AdjustToContents);
+            targetList->setMaximumHeight(160);
+
+            newTargetEdit = new QLineEdit(targetGroup);
+            newTargetEdit->setPlaceholderText(tr("IP address"));
+            newTargetEdit->setClearButtonEnabled(true);
+            addTargetButton = new QPushButton(tr("&Add"), targetGroup);
+            removeTargetButton = new QPushButton(tr("R&emove"), targetGroup);
+
+            QHBoxLayout *targetControlsLayout = new QHBoxLayout;
+            targetControlsLayout->addWidget(newTargetEdit);
+            targetControlsLayout->addWidget(addTargetButton);
+            targetControlsLayout->addWidget(removeTargetButton);
+
+            targetGroupLayout->addWidget(targetList);
+            targetGroupLayout->addLayout(targetControlsLayout);
+        }
 
         invertYCheckbox = new QCheckBox(this);
         invertABCheckbox = new QCheckBox(this);
         invertXYCheckbox = new QCheckBox(this);
         formLayout = new QFormLayout;
 
-        formLayout->addRow(tr("IP &address"), addrLineEdit);
         formLayout->addRow(tr("&Invert Y axis"), invertYCheckbox);
         formLayout->addRow(tr("Invert A<->&B"), invertABCheckbox);
         formLayout->addRow(tr("Invert X<->&Y"), invertXYCheckbox);
@@ -820,6 +856,7 @@ public:
         touchScreenToggle = new QPushButton(this);
         touchScreenToggle->setCheckable(true);
 
+        layout->addWidget(targetGroup);
         layout->addLayout(formLayout);
         layout->addWidget(homeButton);
         layout->addWidget(powerButton);
@@ -827,11 +864,31 @@ public:
         layout->addWidget(remapConfigButton);
         layout->addWidget(touchScreenToggle);
 
-        connect(addrLineEdit, &QLineEdit::textChanged, this,
-                [](const QString &text)
+        connect(addTargetButton, &QPushButton::clicked, this,
+                [this](void)
         {
-            ipAddress = text;
-            settings.setValue("ipAddress", text);
+            addTarget();
+        });
+
+        connect(newTargetEdit, &QLineEdit::returnPressed, this,
+                [this](void)
+        {
+            addTarget();
+        });
+
+        connect(removeTargetButton, &QPushButton::clicked, this,
+                [this](void)
+        {
+            removeSelectedTargets();
+        });
+
+        // Any check-state change (enable/disable a target) updates the live
+        // target list and is persisted immediately.
+        connect(targetList, &QListWidget::itemChanged, this,
+                [this](void)
+        {
+            rebuildTargets();
+            persistTargets();
         });
 
         connect(invertYCheckbox, &QCheckBox::checkStateChanged, this,
@@ -948,7 +1005,37 @@ public:
         remapConfig = new RemapConfig(nullptr, touchScreen);
         this->setWindowTitle(tr("InputRedirectionClient-Qt"));
 
-        addrLineEdit->setText(settings.value("ipAddress", "").toString());
+        // Target list. On first run the legacy single "ipAddress" setting is
+        // migrated into the new list; afterwards "targetIps" is authoritative
+        // (an explicitly empty list counts as authoritative, so removing
+        // every target never resurrects the old address).
+        {
+            QStringList targets = settings.value("targetIps").toStringList();
+            if (!settings.contains("targetIps"))
+            {
+                const QString legacy = settings.value("ipAddress").toString().trimmed();
+                QHostAddress legacyAddr;
+                if (!legacy.isEmpty() && legacyAddr.setAddress(legacy))
+                    targets << legacy;
+                // Commit the migration so the new key is authoritative from
+                // the next run on.
+                settings.setValue("targetIps", targets);
+            }
+            const QStringList disabled = settings.value("disabledTargetIps").toStringList();
+            QSignalBlocker blocker(targetList);
+            for (const QString &ip : targets)
+            {
+                QHostAddress addr;
+                if (!addr.setAddress(ip))
+                    continue; // skip malformed entries from old configs
+                QListWidgetItem *item = new QListWidgetItem(ip);
+                item->setFlags(Qt::ItemIsSelectable | Qt::ItemIsEnabled | Qt::ItemIsUserCheckable);
+                item->setCheckState(disabled.contains(ip) ? Qt::Unchecked : Qt::Checked);
+                targetList->addItem(item);
+            }
+        }
+        rebuildTargets();
+
         invertYCheckbox->setChecked(settings.value("invertY", false).toBool());
         invertABCheckbox->setChecked(settings.value("invertAB", false).toBool());
         invertXYCheckbox->setChecked(settings.value("invertXY", false).toBool());
@@ -959,6 +1046,78 @@ public:
         touchScreenToggle->setChecked(settings.value("showTouchScreen", true).toBool());
         touchScreenToggle->setText(touchScreenToggle->isChecked()
                 ? tr("&Hide touch screen") : tr("&Show touch screen"));
+    }
+
+    // Rebuild the global target list from the UI; only checked entries are
+    // live targets.
+    void rebuildTargets(void)
+    {
+        targetAddresses.clear();
+        for (int i = 0; i < targetList->count(); i++)
+        {
+            QListWidgetItem *item = targetList->item(i);
+            if (item->checkState() != Qt::Checked)
+                continue;
+            QHostAddress addr;
+            if (addr.setAddress(item->text()))
+                targetAddresses.append(addr);
+        }
+    }
+
+    // Persist the full target list (order preserved) plus which entries are
+    // currently unchecked, so disabling a target never loses its address.
+    void persistTargets(void)
+    {
+        QStringList ips, disabled;
+        for (int i = 0; i < targetList->count(); i++)
+        {
+            QListWidgetItem *item = targetList->item(i);
+            ips << item->text();
+            if (item->checkState() != Qt::Checked)
+                disabled << item->text();
+        }
+        settings.setValue("targetIps", ips);
+        settings.setValue("disabledTargetIps", disabled);
+    }
+
+    void addTarget(void)
+    {
+        const QString text = newTargetEdit->text().trimmed();
+        QHostAddress addr;
+        if (!addr.setAddress(text))
+        {
+            // Not a valid IP literal: keep the text selected so it is easy
+            // to correct.
+            newTargetEdit->selectAll();
+            return;
+        }
+        for (int i = 0; i < targetList->count(); i++)
+        {
+            if (targetList->item(i)->text() == text)
+            {
+                // Already in the list; refuse the duplicate.
+                newTargetEdit->selectAll();
+                return;
+            }
+        }
+        QListWidgetItem *item = new QListWidgetItem(text);
+        item->setFlags(Qt::ItemIsSelectable | Qt::ItemIsEnabled | Qt::ItemIsUserCheckable);
+        item->setCheckState(Qt::Checked);
+        targetList->addItem(item);
+        newTargetEdit->clear();
+        rebuildTargets();
+        persistTargets();
+    }
+
+    void removeSelectedTargets(void)
+    {
+        const QList<QListWidgetItem *> selected = targetList->selectedItems();
+        if (selected.isEmpty())
+            return;
+        for (QListWidgetItem *item : selected)
+            delete item; // removes the item from the list widget
+        rebuildTargets();
+        persistTargets();
     }
 
     void show(void)
