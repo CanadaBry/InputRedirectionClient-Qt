@@ -792,6 +792,7 @@ private:
     QLineEdit *addrLineEdit;
     QCheckBox *invertYCheckbox, *invertABCheckbox, *invertXYCheckbox;
     QPushButton *homeButton, *powerButton, *longPowerButton, *remapConfigButton;
+    QPushButton *touchScreenToggle;
     TouchScreen *touchScreen;
     RemapConfig *remapConfig;
 public:
@@ -816,12 +817,15 @@ public:
         homeButton = new QPushButton(tr("&HOME"), this);
         powerButton = new QPushButton(tr("&POWER"), this);
         longPowerButton = new QPushButton(tr("POWER (&long)"), this);
+        touchScreenToggle = new QPushButton(this);
+        touchScreenToggle->setCheckable(true);
 
         layout->addLayout(formLayout);
         layout->addWidget(homeButton);
         layout->addWidget(powerButton);
         layout->addWidget(longPowerButton);
         layout->addWidget(remapConfigButton);
+        layout->addWidget(touchScreenToggle);
 
         connect(addrLineEdit, &QLineEdit::textChanged, this,
                 [](const QString &text)
@@ -929,6 +933,17 @@ public:
            remapConfig->show();
         });
 
+        connect(touchScreenToggle, &QPushButton::toggled, this,
+                [this](bool checked)
+        {
+            if (checked)
+                touchScreen->show();
+            else
+                touchScreen->hide();
+            touchScreenToggle->setText(checked ? tr("&Hide touch screen") : tr("&Show touch screen"));
+            settings.setValue("showTouchScreen", checked);
+        });
+
         touchScreen = new TouchScreen(nullptr);
         remapConfig = new RemapConfig(nullptr, touchScreen);
         this->setWindowTitle(tr("InputRedirectionClient-Qt"));
@@ -937,12 +952,21 @@ public:
         invertYCheckbox->setChecked(settings.value("invertY", false).toBool());
         invertABCheckbox->setChecked(settings.value("invertAB", false).toBool());
         invertXYCheckbox->setChecked(settings.value("invertXY", false).toBool());
+        // Restore the remembered touch screen visibility (default: shown,
+        // like the original build). Only set the button text here — the
+        // actual show/hide happens in show() below, once the event loop
+        // is about to start.
+        touchScreenToggle->setChecked(settings.value("showTouchScreen", true).toBool());
+        touchScreenToggle->setText(touchScreenToggle->isChecked()
+                ? tr("&Hide touch screen") : tr("&Show touch screen"));
     }
 
     void show(void)
     {
         QWidget::show();
-        touchScreen->show();
+        // Respect the remembered toggle state instead of always showing.
+        if (touchScreenToggle->isChecked())
+            touchScreen->show();
         remapConfig->hide();
     }
 
