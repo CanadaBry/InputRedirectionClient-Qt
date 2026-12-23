@@ -38,9 +38,10 @@ The binary is `./InputRedirectionClient-Qt`.
 
 - **Linux** — tested. Gamepads are read through SDL3's evdev backend. If your
   gamepad is not recognized, add yourself to the `input` group.
-- **macOS** — expected to work (SDL3's IOKit/GCController backends; the signal
-  handling is POSIX) but untested.
-- **Windows** — not currently supported.
+- **macOS** — expected to work (SDL3's IOKit/GCController backends) but
+  untested.
+- **Windows** — expected to work (Qt 6 and SDL3 both support Windows; the
+  code is portable) but untested.
 
 ## Settings
 

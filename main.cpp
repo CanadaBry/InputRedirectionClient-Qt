@@ -30,21 +30,19 @@
 #include <QSettings>
 #include <QComboBox>
 #include <QPainter>
-#include <QSocketNotifier>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QListWidget>
 
+// We provide main() ourselves; keep SDL3 from wrapping it (avoids entry
+// point conflicts on some platforms). SDL_main.h declares SDL_SetMainReady().
+#define SDL_MAIN_HANDLED
 #include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
 
 #include <algorithm>
 #include <cmath>
 #include <vector>
-
-#include <csignal>
-#include <cstring>
-#include <fcntl.h>
-#include <unistd.h>
 
 #define CPAD_BOUND          0x5d0
 #define CPP_BOUND           0x7f
@@ -314,6 +312,16 @@ struct SdlGamepadMonitor : public QObject {
 
     SdlGamepadMonitor(QObject *parent = nullptr) : QObject(parent)
     {
+        SDL_SetMainReady();
+
+        // Keep gamepad events flowing while the app is in the background
+        // (required on macOS, harmless elsewhere).
+        SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+        // Don't let SDL3 install its own SIGINT/SIGTERM handlers (they do
+        // not terminate the process); leave the default disposition alone
+        // so Ctrl+C and kill work as they did in the original Qt5 build.
+        SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+
         // SDL3's SDL_Init returns bool (true on success), unlike SDL2's int.
         if (!SDL_Init(SDL_INIT_GAMEPAD)) {
             qWarning() << "SDL_Init(SDL_INIT_GAMEPAD) failed:" << SDL_GetError();
@@ -1150,63 +1158,11 @@ public:
 };
 
 
-// ---------------------------------------------------------------------------
-// Clean shutdown on SIGINT/SIGTERM.
-//
-// SDL3 installs its own signal handlers during SDL_Init() which do *not*
-// terminate the process, so without this, Ctrl+C and `kill` would leave the
-// app running (the old Qt5 build exited via the default signal disposition).
-// Signals are routed through a self-pipe into the Qt event loop (write() is
-// async-signal-safe), which then quits the application cleanly — running the
-// destructors, so QSettings are flushed and SDL is shut down properly.
-// ---------------------------------------------------------------------------
-
-static int signalPipeFds[2] = {-1, -1};
-
-static void termSignalHandler(int)
-{
-    if (signalPipeFds[1] != -1) {
-        char byte = 1;
-        ssize_t r = ::write(signalPipeFds[1], &byte, 1);
-        (void)r;
-    }
-}
-
-// Must run after SDL_Init() (i.e. after SdlGamepadMonitor is constructed) so
-// our handlers override the ones SDL installed.
-static void installSignalHandling(QApplication *app)
-{
-    if (pipe(signalPipeFds) != 0)
-        return; // best-effort: keep SDL's behavior if this fails
-
-    fcntl(signalPipeFds[0], F_SETFL, O_NONBLOCK);
-    fcntl(signalPipeFds[0], F_SETFD, FD_CLOEXEC);
-    fcntl(signalPipeFds[1], F_SETFD, FD_CLOEXEC);
-
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = termSignalHandler;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGINT, &sa, nullptr);
-    sigaction(SIGTERM, &sa, nullptr);
-
-    QSocketNotifier *notifier = new QSocketNotifier(signalPipeFds[0], QSocketNotifier::Read, app);
-    QObject::connect(notifier, &QSocketNotifier::activated, app,
-            [app](QSocketDescriptor)
-    {
-        char buffer[64];
-        while (::read(signalPipeFds[0], buffer, sizeof(buffer)) > 0) {}
-        app->quit();
-    });
-}
-
-
 int main(int argc, char *argv[])
 {
     QApplication a(argc, argv);
     Widget w;
     SdlGamepadMonitor m(&w);
-    installSignalHandling(&a);
     FrameTimer t(&w);
     t.start(50);
     w.show();
